@@ -66,13 +66,11 @@ from gateway.platforms.base import (
     BasePlatformAdapter, CachedMedia, SendResult, cache_media_bytes_async,
 )
 from gateway.platforms.helpers import cancel_task
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.config import Platform
+from plugins.platforms.buzz.buzz_cursors import _SEEN_CAP, BuzzCursorMixin
 
 
-_PRESENCE_KIND = 20001
-_TYPING_KIND = 20002
-_PRESENCE_HEARTBEAT_SECS = 60.0  # relay expires a presence entry after ~180s
 _CHAT_KIND = 9  # ``messages get`` also returns housekeeping kinds, never dispatched
 # Chat + forum post/comment; stream kinds wait for confirmed semantics. ``_is_direct_message_event``
 # stays kind-9-only so a p-tagged forum post can't be reclassified as a DM and bypass mention gating.
@@ -99,9 +97,6 @@ def _escape_unresolved_presentation_mention(content: str, error: str) -> Optiona
 
 
 _FETCH_LIMIT = 50  # events per poll / seed call
-_SEEN_CAP = 500  # per-channel de-dupe set bound (events)
-_CURSOR_STATE_SUBDIR = "buzz"  # per-channel cursors survive a restart under HERMES_HOME
-_CURSOR_STATE_FILENAME = "channel-cursors.json"
 _DM_DISCOVERY_EVERY = 5  # re-run DM discovery every N poll sweeps
 _DEFAULT_POLL_INTERVAL = 4.0
 _MIN_POLL_INTERVAL = 1.0
@@ -400,7 +395,7 @@ async def _exec_buzz(
     input_text: Optional[str] = None, timeout: float = _CLI_TIMEOUT,
 ) -> tuple[int, str, str]:
     """Run the buzz CLI (argv, never a shell) -> ``(rc, stdout, stderr)``. Key travels via env only."""
-    from tools.environments.local import hermes_subprocess_env
+    from terminal_backends.local import hermes_subprocess_env
     env = hermes_subprocess_env()  # a third-party CLI: its own key only, never Hermes' credentials
     env["HOME"] = env["HERMES_REAL_HOME"]  # its own config and credentials file live under the user's HOME
     env["BUZZ_RELAY_URL"] = relay_url
@@ -513,12 +508,10 @@ _MEDIA_KIND_PRIORITY = (("image", MessageType.PHOTO), ("audio", MessageType.AUDI
 _ATTACHMENT_KIND_TYPES = {"image": MessageType.PHOTO, "video": MessageType.VIDEO, "audio": MessageType.AUDIO, "document": MessageType.DOCUMENT}
 
 
-class BuzzAdapter(BasePlatformAdapter):
+class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
     """Buzz adapter (WebSocket push with poll fallback) for the BasePlatformAdapter interface."""
 
-    _OK_EMOJI = "✅"
-    _FAIL_EMOJI = "❌"
-
+    serial_receive_loop = True  # WS listener and poll sweep both await each event batch before reading the next
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("buzz"))
         extra = getattr(config, "extra", {}) or {}
@@ -558,7 +551,6 @@ class BuzzAdapter(BasePlatformAdapter):
         # Identity — filled in by connect() from ``buzz users get``
         self._self_pubkey = self._self_npub = self._display_name = ""
         self._poll_task: Optional[asyncio.Task] = None
-        self._presence_task: Optional[asyncio.Task] = None
         self._ws_task: Optional[asyncio.Task] = None
         self._ws_ready: Optional[asyncio.Event] = None
         self._membership_since = self._poll_count = 0
@@ -575,6 +567,7 @@ class BuzzAdapter(BasePlatformAdapter):
         self._restored_cursors: dict[str, dict] = {}
         # Orders off-loop cursor writes: each snapshot is taken under it, so an older one never lands last.
         self._cursor_write_lock = asyncio.Lock()
+        self._cursor_snapshots = self._cursor_written = 0  # cursor write generations taken / landed
         self._channel_names: dict[str, str] = {}
         # channel_id -> raw ``channels list`` entry; drives DM-vs-channel classification.
         self._channel_meta: dict[str, dict] = {}
@@ -700,9 +693,6 @@ class BuzzAdapter(BasePlatformAdapter):
                 return False
         if transport_used == "poll":
             self._poll_task = asyncio.create_task(self._poll_loop())
-        # Presence: announce online and keep the relay's ~180s TTL alive with a 60s heartbeat.
-        await self._publish_presence("online")
-        self._presence_task = asyncio.create_task(self._presence_loop())
         self._mark_connected()
         logger.info(
             "Buzz: connected to %s as %s, watching %d channel(s) via %s%s",
@@ -721,11 +711,6 @@ class BuzzAdapter(BasePlatformAdapter):
         self._ws_task = None
         await cancel_task(self._poll_task)
         self._poll_task = None
-        await cancel_task(self._presence_task)
-        self._presence_task = None
-        # Best-effort "offline" so the relay clears our presence entry immediately
-        # instead of waiting out the ~180s TTL.
-        await self._publish_presence("offline")
         self._channel_state = {}
         self._poll_count = 0
 
@@ -869,14 +854,7 @@ class BuzzAdapter(BasePlatformAdapter):
         return SendResult(success=True, message_id=event_id)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        """Publish a kind:20002 typing event. Best-effort — never raises; the turn
-        machinery already calls this repeatedly during a turn, so no keepalive loop needed here."""
-        if not self._private_key:
-            return
-        try:
-            await self._send_ephemeral(self._build_ephemeral_event(_TYPING_KIND, "", [["h", str(chat_id)]]))
-        except Exception:
-            logger.debug("Buzz: typing publish failed", exc_info=True)
+        """Buzz has no typing indicator API — no-op."""
 
     async def send_reaction(self, chat_id: str, message_id: str, emoji: str) -> bool:
         """Best-effort reaction via buzz-cli; failures are logged, never raised."""
@@ -887,85 +865,6 @@ class BuzzAdapter(BasePlatformAdapter):
         if code != 0:
             logger.debug("Buzz: reaction add failed for message %s in %s — %s", message_id[:12], chat_id, _cli_error_message(err, code))
         return code == 0
-
-    async def _remove_reaction(self, chat_id: str, message_id: str) -> bool:
-        """Remove our own 👀 ack via buzz-cli; failures are logged, never raised."""
-        if not self.cli_path or not message_id:
-            return False
-        code, _out, err = await self._run_cli(["reactions", "remove", "--event", str(message_id), "--emoji", "👀"])
-        if code != 0:
-            logger.debug("Buzz: reaction remove failed for message %s in %s — %s", message_id[:12], chat_id, _cli_error_message(err, code))
-        return code == 0
-
-    async def on_processing_start(self, event: MessageEvent) -> None:
-        """👀 seen ack while a turn is in flight — visibility into whether the agent is doing anything."""
-        chat_id = getattr(event.source, "chat_id", None)
-        message_id = getattr(event, "message_id", None)
-        if chat_id and message_id:
-            await self.send_reaction(chat_id, message_id, "👀")
-
-    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap 👀 for ✅/❌. CANCELLED leaves it unreacted."""
-        chat_id = getattr(event.source, "chat_id", None)
-        message_id = getattr(event, "message_id", None)
-        if not chat_id or not message_id:
-            return
-        await self._remove_reaction(chat_id, message_id)
-        emoji = {ProcessingOutcome.SUCCESS: self._OK_EMOJI, ProcessingOutcome.FAILURE: self._FAIL_EMOJI}.get(outcome)
-        if emoji:
-            await self.send_reaction(chat_id, message_id, emoji)
-
-    def _build_ephemeral_event(self, kind: int, content: str, tags: List[List[str]]) -> dict:
-        """Sign a kind:2000x ephemeral event with the identity key."""
-        pubkey = _nostr_auth.public_key_hex(self._private_key)
-        timestamp = int(time.time())
-        serialized = json.dumps(
-            [0, pubkey, timestamp, kind, tags, content], separators=(",", ":"), ensure_ascii=False
-        ).encode()
-        event_id = hashlib.sha256(serialized).digest()
-        return {
-            "id": event_id.hex(), "pubkey": pubkey, "created_at": timestamp, "kind": kind,
-            "tags": tags, "content": content, "sig": _nostr_auth.schnorr_sign(event_id, self._private_key).hex(),
-        }
-
-    async def _send_ephemeral(self, event: dict) -> None:
-        """Publish an ephemeral event over a short-lived authenticated WebSocket.
-
-        Ephemeral kinds are only accepted over an authenticated connection, so this
-        reuses ``_authenticate_websocket`` (same NIP-42 handshake as the inbound transport)
-        on a dedicated connection rather than the shared inbound socket.
-        """
-        import websockets
-        url = self._websocket_url()
-        async with websockets.connect(url, open_timeout=_WS_AUTH_TIMEOUT, close_timeout=5) as ws:
-            await self._authenticate_websocket(ws)
-            await ws.send(json.dumps(["EVENT", event], separators=(",", ":")))
-            while True:
-                response = json.loads(await asyncio.wait_for(ws.recv(), timeout=_WS_AUTH_TIMEOUT))
-                if isinstance(response, list) and len(response) >= 3 and response[0] == "OK" and response[1] == event["id"]:
-                    if response[2] is not True:
-                        raise ConnectionError(f"ephemeral publish rejected: {response[3] if len(response) > 3 else '?'}")
-                    return
-
-    async def _publish_presence(self, status: str) -> None:
-        """Publish a kind:20001 presence event ("online"/"offline"). Never raises."""
-        if not self._private_key:
-            return
-        try:
-            await self._send_ephemeral(self._build_ephemeral_event(_PRESENCE_KIND, status, []))
-        except Exception:
-            logger.debug("Buzz: presence publish (%s) failed", status, exc_info=True)
-
-    async def _presence_loop(self) -> None:
-        """60s presence heartbeat; relay expires the entry after ~180s."""
-        try:
-            while True:
-                await asyncio.sleep(_PRESENCE_HEARTBEAT_SECS)
-                await self._publish_presence("online")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("Buzz: presence heartbeat loop crashed", exc_info=True)
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         """Edit a sent message (streamed replies). The CLI reports a NEW event id but the stream consumer
@@ -1333,67 +1232,6 @@ class BuzzAdapter(BasePlatformAdapter):
     def _new_channel_state(self, chat_type: str) -> dict:
         return {"chat_type": chat_type, "last_ts": 0, "seen": OrderedDict(), "event_meta": OrderedDict()}
 
-    # ── Durable channel cursors ───────────────────────────────────────────
-
-    @staticmethod
-    def _cursor_path() -> Path:
-        from hermes_constants import get_hermes_home
-        return get_hermes_home() / _CURSOR_STATE_SUBDIR / _CURSOR_STATE_FILENAME
-
-    def _load_cursors(self) -> None:
-        """Read persisted cursors; another identity/relay's file is ignored (ids collide), failures seed from history."""
-        self._restored_cursors = {}
-        try:
-            if not (path := self._cursor_path()).exists():
-                return
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            logger.debug("Buzz: could not read channel cursors", exc_info=True)
-            return
-        if not isinstance(data, dict) or data.get("identity") != self._self_pubkey or data.get("relay") != self.relay_url:
-            return
-        if not isinstance(channels := data.get("channels"), dict):
-            return
-        for channel_id, entry in channels.items():
-            if not isinstance(entry, dict):
-                continue
-            try:
-                last_ts = int(entry.get("last_ts") or 0)
-            except (TypeError, ValueError):
-                continue
-            raw_seen = entry.get("seen")
-            seen = [str(event_id) for event_id in raw_seen][-_SEEN_CAP:] if isinstance(raw_seen, list) else []
-            self._restored_cursors[str(channel_id)] = {"chat_type": str(entry.get("chat_type") or ""), "last_ts": last_ts, "seen": seen}
-
-    def _cursor_payload(self) -> dict:
-        """Snapshot of every watched channel's cursor (taken on the loop: ``_channel_state`` is loop-owned)."""
-        channels = {
-            channel_id: {
-                "chat_type": state.get("chat_type") or "group", "last_ts": int(state.get("last_ts") or 0),
-                "seen": list(state.get("seen") or ()),
-            }
-            for channel_id, state in self._channel_state.items()
-        }
-        return {"identity": self._self_pubkey, "relay": self.relay_url, "channels": channels}
-
-    def _save_cursors(self) -> None:
-        """Persist every watched channel's cursor.  Never raises."""
-        self._write_cursors(self._cursor_path(), self._cursor_payload())
-
-    @staticmethod
-    def _write_cursors(path: Path, payload: dict) -> None:
-        try:
-            from utils import atomic_json_write
-            atomic_json_write(path, payload, indent=None)
-        except Exception:
-            logger.debug("Buzz: could not persist channel cursors", exc_info=True)
-
-    @staticmethod
-    def _cursor_mark(state: dict) -> tuple:
-        """Cheap change detector for one channel's cursor."""
-        seen = state.get("seen") or ()
-        return int(state.get("last_ts") or 0), len(seen), (next(reversed(seen), None) if seen else None)
-
     def _restore_channel_state(self, channel_id: str, chat_type: str) -> bool:
         """Install a persisted cursor (True when one existed): seeding would mark downtime arrivals as seen.
 
@@ -1498,10 +1336,9 @@ class BuzzAdapter(BasePlatformAdapter):
         for event in events:
             await self._handle_event(channel_id, state, event)
         self._trim_seen(state)
-        if self._cursor_mark(state) != before:
-            # The write fsyncs + renames, and on the WebSocket transport this runs once per inbound event.
-            async with self._cursor_write_lock:
-                await asyncio.to_thread(self._write_cursors, self._cursor_path(), self._cursor_payload())
+        if self._cursor_mark(state) != before:  # never past a busy input held uncommitted (serial reader)
+            from gateway.session_ingress_burst import when_returned_inputs_durable
+            await when_returned_inputs_durable(self, self._cursor_writer())
 
     @staticmethod
     def _parse_imeta_attachments(event: dict) -> tuple[list[dict], int]:
@@ -1526,7 +1363,7 @@ class BuzzAdapter(BasePlatformAdapter):
                 size = int(fields.get("size", ""))
                 parsed = urlsplit(url)
                 parsed_hostname = parsed.hostname
-                parsed.port  # access validates malformed/non-numeric ports
+                _ = parsed.port  # access validates malformed/non-numeric ports
             except (TypeError, ValueError):
                 rejected += 1
                 continue
